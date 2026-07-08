@@ -1,78 +1,95 @@
-// ============================================================================
-// Project: AHB-to-Wishbone Bridge Verification
-// File: tb_ahb2wb.sv
-// Author: [Your Name]
-// Date: [Current Date]
-// Description: Testbench integrating the bridge and dummy slave. Verifies 
-//              protocol translation and AHB HREADYOUT stalling behavior.
-// ============================================================================
+`timescale 1ns/1ps
 
 module tb_ahb2wb;
 
-    // Clock and Reset Generation
-    logic HCLK = 0, HRESETn = 0;
-    always #5 HCLK = ~HCLK;
+    // --- System Parameters ---
+    parameter ADDR_WIDTH = 32;
+    parameter DATA_WIDTH = 32;
 
-    // AHB Signals - Initialized to 0 to prevent X-propagation logic failures
-    logic        HSEL   = 0;
-    logic        HREADY = 1;
-    logic        HWRITE = 0;
-    logic [31:0] HADDR  = 0;
-    logic [31:0] HWDATA = 0;
-    logic [1:0]  HTRANS = 0;
-    logic [2:0]  HSIZE  = 0;
-    
-    // AHB Bridge Outputs
-    logic        HREADYOUT;
-    logic [31:0] HRDATA;
-    logic [1:0]  HRESP;
+    // --- Global Clock & Reset ---
+    logic HCLK;
+    logic HRESETn;
 
-    // Wishbone Signals
-    logic        CYC_O, STB_O, WE_O, ACK_I, ERR_I;
-    logic [31:0] ADR_O, DAT_O, DAT_I;
-    logic [3:0]  SEL_O;
+    // Clock Generation (100MHz)
+    initial begin
+        HCLK = 0;
+        forever #5 HCLK = ~HCLK; 
+    end
 
-    // Instantiate the Device Under Test (Bridge)
-    ahb2wb_bridge bridge_dut (.*);
+    // Reset Generation
+    initial begin
+        HRESETn = 0;
+        #20 HRESETn = 1;
+    end
 
-    // Instantiate the Dummy Slave Target
-    wb_dummy_slave slave_dut (
-        .CLK_I(HCLK), 
-        .RST_I(~HRESETn), 
-        .CYC_I(CYC_O), 
-        .STB_I(STB_O), 
-        .ACK_I(ACK_I)
+    // --- Instantiate the Interface ---
+    bridge_if vif(HCLK, HRESETn);
+
+    // --- Instantiate the DUT (Bridge) ---
+    ahb2wb_bridge #(
+        .ADDR_WIDTH(ADDR_WIDTH),
+        .DATA_WIDTH(DATA_WIDTH)
+    ) dut (
+        .HCLK(vif.HCLK),
+        .HRESETn(vif.HRESETn),
+        
+        // AHB Connections
+        .HSEL(vif.HSEL),
+        .HADDR(vif.HADDR),
+        .HWDATA(vif.HWDATA),
+        .HWRITE(vif.HWRITE),
+        .HSIZE(vif.HSIZE),
+        .HTRANS(vif.HTRANS),
+        .HREADYOUT(vif.HREADYOUT),
+        .HRDATA(vif.HRDATA),
+        .HRESP(vif.HRESP),
+        
+        // Wishbone Connections
+        .CYC_O(vif.CYC_O),
+        .STB_O(vif.STB_O),
+        .WE_O(vif.WE_O),
+        .ADR_O(vif.ADR_O),
+        .DAT_O(vif.DAT_O),
+        .SEL_O(vif.SEL_O),
+        .DAT_I(vif.DAT_I),
+        .ACK_I(vif.ACK_I),
+        .ERR_I(vif.ERR_I)
     );
-    
-    // Tie off unused slave inputs to prevent 'X' logic failures during simulation
-    assign DAT_I = 32'h00000000;
-    assign ERR_I = 1'b0;
+
+    // --- Instantiate the Dummy Wishbone Slave ---
+    // (Assuming your slave uses standard naming conventions)
+    wb_dummy_slave #(
+        .ADDR_WIDTH(ADDR_WIDTH),
+        .DATA_WIDTH(DATA_WIDTH)
+    ) slave (
+        .clk_i(vif.HCLK),
+        .rst_ni(vif.HRESETn),
+        .cyc_i(vif.CYC_O),
+        .stb_i(vif.STB_O),
+        .we_i(vif.WE_O),
+        .adr_i(vif.ADR_O),
+        .dat_i(vif.DAT_O),
+        .sel_i(vif.SEL_O),
+        .dat_o(vif.DAT_I),
+        .ack_o(vif.ACK_I),
+        .err_o(vif.ERR_I)
+    );
+
+    // --- Execute the Environment ---
+    bridge_env env;
 
     initial begin
-        // Enable waveform dumping for EDA Playground (EPWave)
-        $dumpfile("dump.vcd"); 
+        // Link the virtual interface to the environment
+        env = new(vif);
+        
+        // Run the main test sequence
+        env.run();
+    end
+
+    // --- Waveform Dumping for EDA Playground ---
+    initial begin
+        $dumpfile("dump.vcd");
         $dumpvars(0, tb_ahb2wb);
-        
-        // Assert Reset to initialize system
-        #15 HRESETn = 1;
-        @(posedge HCLK);
-        
-        // Stimulus: Initiate AHB Write NONSEQ Transfer
-        @(posedge HCLK);
-        HSEL   = 1; 
-        HTRANS = 2'b10;      // NONSEQ (Initiator)
-        HADDR  = 32'h1000; 
-        HWRITE = 1;          // Write Mode
-        HSIZE  = 3'b010;     // 32-bit Word size
-        HWDATA = 32'hA5A5A5A5;
-        
-        // Return AHB bus to IDLE after initiating the transfer
-        @(posedge HCLK);
-        HSEL   = 0;
-        HTRANS = 2'b00;      // IDLE
-        
-        // Allow enough time for the FSM to process wait-states and finish
-        #100 $finish;
     end
 
 endmodule

@@ -1,95 +1,151 @@
-// ============================================================================
-// Project: AHB-to-Wishbone Bridge Verification
-// File: ahb2wb_bridge.sv
-// Author: [Your Name]
-// Date: [Current Date]
-// Description: RTL implementation of an AHB-to-Wishbone bridge. Translates 
-//              pipelined AHB transfers into flat Wishbone B.3 transfers.
-//              Utilizes HREADYOUT to stall AHB during Wishbone wait states.
-// ============================================================================
+`timescale 1ns/1ps
 
-module ahb2wb_bridge (
-    // --- AHB Slave Interface ---
-    input  logic         HCLK, 
-    input  logic         HRESETn, 
-    input  logic         HSEL, 
-    input  logic         HREADY, 
-    input  logic         HWRITE,
-    input  logic [31:0]  HADDR, 
-    input  logic [31:0]  HWDATA,
-    input  logic [1:0]   HTRANS, 
-    input  logic [2:0]   HSIZE,
-    output logic         HREADYOUT, 
-    output logic [31:0]  HRDATA, 
-    output logic [1:0]   HRESP,
+module ahb2wb_bridge #(
+    // --- Parameters ---
+    parameter ADDR_WIDTH = 32,
+    parameter DATA_WIDTH = 32
+)(
+    // --- Global Signals ---
+    input  logic                      HCLK,
+    input  logic                      HRESETn,
 
-    // --- Wishbone Master Interface ---
-    output logic         CYC_O, 
-    output logic         STB_O, 
-    output logic         WE_O, 
-    output logic [31:0]  ADR_O, 
-    output logic [31:0]  DAT_O, 
-    output logic [3:0]   SEL_O,
-    input  logic [31:0]  DAT_I, 
-    input  logic         ACK_I, 
-    input  logic         ERR_I
+    // --- AHB Slave Interface (Inputs from Master) ---
+    input  logic                      HSEL,
+    input  logic [ADDR_WIDTH-1:0]     HADDR,
+    input  logic [DATA_WIDTH-1:0]     HWDATA,
+    input  logic                      HWRITE,
+    input  logic [2:0]                HSIZE,
+    input  logic [1:0]                HTRANS,
+    
+    // --- AHB Slave Interface (Outputs to Master) ---
+    output logic                      HREADYOUT,
+    output logic [DATA_WIDTH-1:0]     HRDATA,
+    output logic [1:0]                HRESP,
+
+    // --- Wishbone Master Interface (Outputs to Slave) ---
+    output logic                      CYC_O,
+    output logic                      STB_O,
+    output logic                      WE_O,
+    output logic [ADDR_WIDTH-1:0]     ADR_O,
+    output logic [DATA_WIDTH-1:0]     DAT_O,
+    output logic [3:0]                SEL_O,
+    
+    // --- Wishbone Master Interface (Inputs from Slave) ---
+    input  logic [DATA_WIDTH-1:0]     DAT_I,
+    input  logic                      ACK_I,
+    input  logic                      ERR_I
 );
 
-    // FSM State Encoding
-    typedef enum logic [2:0] {IDLE, LATCH_ADDR, WB_ACTIVE, WAIT_ACK, COMPLETE} state_t;
-    state_t state, next_state;
-    
-    // Internal Latches for AHB Address Phase Data
-    logic [31:0] latched_addr;
-    logic        latched_write;
-    logic [2:0]  latched_size;
+    // --- FSM State Encoding ---
+    typedef enum logic [2:0] {
+        IDLE       = 3'b000,
+        LATCH_ADDR = 3'b001,
+        WB_ACTIVE  = 3'b010,
+        WAIT_ACK   = 3'b011,
+        COMPLETE   = 3'b100
+    } state_t;
 
-    // Stall AHB bus when FSM is actively processing a Wishbone transfer
-    assign HREADYOUT = (state == IDLE || state == COMPLETE);
-    assign HRESP     = ERR_I ? 2'b01 : 2'b00;
+    state_t current_state, next_state;
 
-    // FSM: Sequential State Register
+    // --- Internal Latches for AHB Pipelined Data ---
+    logic [ADDR_WIDTH-1:0] latched_addr;
+    logic                  latched_write;
+    logic [2:0]            latched_size;
+
+    // --- Sequential Logic: State Memory & Data Latching ---
     always_ff @(posedge HCLK or negedge HRESETn) begin
-        if (!HRESETn) state <= IDLE;
-        else          state <= next_state;
-    end
-
-    // FSM: Combinational Next-State Logic
-    always_comb begin
-        next_state = state;
-        case (state)
-            IDLE:       next_state = (HSEL && HTRANS[1]) ? LATCH_ADDR : IDLE; // Wait for NONSEQ/SEQ
-            LATCH_ADDR: next_state = WB_ACTIVE;                               // Transition to active phase
-            WB_ACTIVE:  next_state = WAIT_ACK;                                // Wait for WB slave response
-            WAIT_ACK:   next_state = (ACK_I || ERR_I) ? COMPLETE : WAIT_ACK;  // Handshake complete
-            COMPLETE:   next_state = IDLE;                                    // Recover and ready next cycle
-            default:    next_state = IDLE;
-        endcase
-    end
-
-    // Latch AHB Address Phase inputs to align with AHB Data Phase
-    always_ff @(posedge HCLK) begin
-        if (state == LATCH_ADDR) begin
-            latched_addr  <= HADDR;
-            latched_write <= HWRITE;
-            latched_size  <= HSIZE;
+        if (!HRESETn) begin
+            current_state <= IDLE;
+            latched_addr  <= '0;
+            latched_write <= '0;
+            latched_size  <= '0;
+        end else begin
+            current_state <= next_state;
+            
+            // Latch the address phase signals so they are available during the data phase
+            if (current_state == IDLE && HSEL && (HTRANS == 2'b10 || HTRANS == 2'b11)) begin
+                latched_addr  <= HADDR;
+                latched_write <= HWRITE;
+                latched_size  <= HSIZE;
+            end
         end
     end
 
-    // Decode AHB HSIZE into Wishbone SEL_O (Byte Lane Enables)
+    // --- Combinational Logic: Next State & Outputs ---
     always_comb begin
-        unique case (latched_size)
-            3'b000:  SEL_O = 4'b0001 << latched_addr[1:0];      // 8-bit Byte
-            3'b001:  SEL_O = 4'b0011 << {latched_addr[1], 1'b0}; // 16-bit Half-Word
-            default: SEL_O = 4'b1111;                            // 32-bit Word
+        // Zero-initialization defaults (prevents X-propagation)
+        next_state = current_state;
+        HREADYOUT  = 1'b1;
+        HRESP      = 2'b00; // OKAY
+        HRDATA     = '0;
+        
+        CYC_O      = 1'b0;
+        STB_O      = 1'b0;
+        WE_O       = 1'b0;
+        ADR_O      = '0;
+        DAT_O      = '0;
+        SEL_O      = 4'b1111; // Default to full 32-bit word selection
+
+        case (current_state)
+            IDLE: begin
+                HREADYOUT = 1'b1;
+                // Check for valid Non-Sequential (10) or Sequential (11) transfer
+                if (HSEL && (HTRANS == 2'b10 || HTRANS == 2'b11)) begin
+                    next_state = LATCH_ADDR;
+                end
+            end
+
+            LATCH_ADDR: begin
+                // AHB Data phase starts here, assert stall to freeze AHB Master
+                HREADYOUT  = 1'b0; 
+                next_state = WB_ACTIVE;
+            end
+
+            WB_ACTIVE: begin
+                HREADYOUT = 1'b0; // Maintain stall
+                
+                // Assert Wishbone Control Signals concurrently
+                CYC_O = 1'b1;
+                STB_O = 1'b1;
+                WE_O  = latched_write;
+                ADR_O = latched_addr;
+                
+                // Route AHB Data directly to Wishbone Data if it's a write
+                if (latched_write) begin
+                    DAT_O = HWDATA;
+                end
+                
+                next_state = WAIT_ACK;
+            end
+
+            WAIT_ACK: begin
+                HREADYOUT = 1'b0; // Maintain stall
+                CYC_O     = 1'b1;
+                STB_O     = 1'b1;
+                WE_O      = latched_write;
+                ADR_O     = latched_addr;
+                if (latched_write) DAT_O = HWDATA;
+
+                // Wait for target response
+                if (ACK_I) begin
+                    next_state = COMPLETE;
+                end else if (ERR_I) begin
+                    HRESP      = 2'b01; // ERROR
+                    next_state = COMPLETE;
+                end
+            end
+
+            COMPLETE: begin
+                // Release the stall and route read data back to AHB
+                HREADYOUT = 1'b1; 
+                if (!latched_write) begin
+                    HRDATA = DAT_I;
+                end
+                next_state = IDLE;
+            end
+            
+            default: next_state = IDLE;
         endcase
     end
-
-    // Map outputs to Wishbone interface
-    assign {CYC_O, STB_O} = (state == WB_ACTIVE || state == WAIT_ACK) ? 2'b11 : 2'b00;
-    assign ADR_O  = latched_addr;
-    assign WE_O   = latched_write;
-    assign DAT_O  = HWDATA;
-    assign HRDATA = DAT_I;
 
 endmodule
